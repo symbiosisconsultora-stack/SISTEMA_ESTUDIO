@@ -497,6 +497,7 @@ const TABLE_MAP = {
   transferencias:       'transferencias',
   traspasos_caja:       'traspasos_caja',
   retiros:              'retiros',
+  depositos:            'depositos',
 };
 
 // Campos snake_case ↔ camelCase por tabla
@@ -506,6 +507,7 @@ const FIELD_TO_DB = {
   transferencias:  { bancoOrigenId:'banco_origen_id', bancoDestinoId:'banco_destino_id', fechaCreacion:'fecha_creacion' },
   traspasos_caja:  { cajaOrigenId:'caja_origen_id', cajaDestinoId:'caja_destino_id', fechaCreacion:'fecha_creacion' },
   retiros:         { bancoId:'banco_id', cajaId:'caja_id', fechaCreacion:'fecha_creacion' },
+  depositos:       { cajaOrigenId:'caja_origen_id', bancoDestinoId:'banco_destino_id', fechaCreacion:'fecha_creacion' },
   productos_venta: { rubroId:'rubro_id' },
   productos_compra:{ rubroId:'rubro_id' },
   bancos:          { numeroCuenta:'numero_cuenta', saldoInicial:'saldo_inicial' },
@@ -538,6 +540,7 @@ const TABLE_COLS = {
   transferencias:  new Set(['id','empresa_id','numero','fecha','banco_origen_id','banco_destino_id','importe','observaciones','fecha_creacion']),
   traspasos_caja:  new Set(['id','empresa_id','numero','fecha','caja_origen_id','caja_destino_id','importe','observaciones','fecha_creacion']),
   retiros:         new Set(['id','empresa_id','numero','fecha','banco_id','caja_id','importe','persona','observaciones','fecha_creacion']),
+  depositos:       new Set(['id','empresa_id','numero','fecha','caja_origen_id','banco_destino_id','importe','observaciones','fecha_creacion']),
 };
 const FIELD_FROM_DB = {};
 Object.entries(FIELD_TO_DB).forEach(([tbl, map]) => {
@@ -1126,6 +1129,8 @@ async function saveNuevaEmpresa(){
 
 async function selectEmpresa(id){
   showLoading('Cargando empresa...');
+  // Resetear filtros de tesorería al cambiar de empresa
+  _tesDesde='';_tesHasta='';_tesBanco='';_tesCaja='';_tesFP='';_tesTipo='';
   const list=await DB.getEmpresas();
   _empresa=list.find(e=>e.id===id);
   if(!_empresa){hideLoading();return}
@@ -2765,7 +2770,7 @@ async function saveReciboRapido(facId){
   // marcar factura cobrada solo si el importe cubre el total
   const facToMark=await DB.getE(eid,'facturas_venta').then(fvs=>fvs.find(f=>f.id===facId));
   if(facToMark&&importe>=facToMark.total-0.001){await DB.upsertItem(eid,'facturas_venta',{...facToMark,estado:'cobrada',fechaCobro:recibo.fecha});DB._clearCache(eid,'facturas_venta');}
-  closeModal();toast(`Cobro registrado · ${numero}`,'success');renderVentas();
+  closeModal();toast(`Cobro registrado · ${numero}`,'success');renderVentas();if(_seccion==='tesoreria')renderTesoreria();
 }
 
 // ═══════════════════════════════════════════════════════════
@@ -3352,6 +3357,7 @@ async function renderTesoreria(){
   var transferencias=[];try{transferencias=await DB.getE(eid,'transferencias');}catch(e){}
   var traspasosCaja=[];try{traspasosCaja=await DB.getE(eid,'traspasos_caja');}catch(e){}
   var retiros=[];try{retiros=await DB.getE(eid,'retiros');}catch(e){}
+  var depositos=[];try{depositos=await DB.getE(eid,'depositos');}catch(e){}
   var cajasAll2=await DB.getE(eid,'cajas');
 
   // Movimientos: unificamos todo en una lista con bancoId
@@ -3377,6 +3383,14 @@ async function renderTesoreria(){
     var bk=bancos.find(x=>x.id===r.bancoId);
     var cj=cajasAll2.find(x=>x.id===r.cajaId);
     movs.push({id:r.id,_retId:r.id,fecha:r.fecha,tipo:'Retiro',subtipo:'Retiro',numero:r.numero,importe:r.importe,dir:'out',fpId:'',bancoId:r.bancoId||'',cajaId:r.cajaId||'',ref:'',entidad:null,_persona:r.persona,_bk:bk,_cj:cj,tabla:'retiros',_esRetiro:true});
+  });
+
+  // Depósitos: caja → banco (egreso caja + ingreso banco)
+  depositos.forEach(function(d){
+    var cjOrig=cajasAll2.find(x=>x.id===d.cajaOrigenId);
+    var bkDest=bancos.find(x=>x.id===d.bancoDestinoId);
+    movs.push({id:d.id+'__out',_depId:d.id,fecha:d.fecha,tipo:'Depósito',subtipo:'Egreso',numero:d.numero,importe:d.importe,dir:'out',fpId:'',bancoId:'',cajaId:d.cajaOrigenId,ref:d.bancoDestinoId,entidad:null,_cjOrig:cjOrig,_bkDest:bkDest,tabla:'depositos',_esDeposito:true});
+    movs.push({id:d.id+'__in',_depId:d.id,fecha:d.fecha,tipo:'Depósito',subtipo:'Ingreso',numero:d.numero,importe:d.importe,dir:'in',fpId:'',bancoId:d.bancoDestinoId,cajaId:'',ref:d.cajaOrigenId,entidad:null,_cjOrig:cjOrig,_bkDest:bkDest,tabla:'depositos',_esDeposito:true});
   });
 
   // Traspasos entre cajas: dos movimientos por traspaso
@@ -3442,6 +3456,11 @@ async function renderTesoreria(){
       var dstNombre=m._bDest?esc(m._bDest.nombre):'?';
       entNombre=oriNombre+' → '+dstNombre;
       destino=m.dir==='out'?oriNombre:dstNombre;
+    } else if(m._esDeposito){
+      var depCjNombre=m._cjOrig?esc(m._cjOrig.nombre):'?';
+      var depBkNombre=m._bkDest?esc(m._bkDest.nombre):'?';
+      entNombre=depCjNombre+' → '+depBkNombre;
+      destino=m.dir==='out'?depCjNombre:depBkNombre;
     } else if(m._esTraspaso){
       var cOriNombre=m._cOrig?esc(m._cOrig.nombre):'?';
       var cDstNombre=m._cDest?esc(m._cDest.nombre):'?';
@@ -3455,18 +3474,18 @@ async function renderTesoreria(){
       destino=bk?esc(bk.nombre):cj?esc(cj.nombre):'—';
     }
     var printId=m.imprimibleId||m.id;
-    var baseId=m._recId||m._tsfId||m._tspId||m._retId||m.id;
+    var baseId=m._recId||m._tsfId||m._tspId||m._retId||m._depId||m.id;
     var printBtn=m.imprimible==='recibo'?'<button class="btn btn-ghost btn-sm btn-icon" title="Imprimir recibo" onclick="imprimirComprobante(\'recibo\',\''+printId+'\')">🖨️</button>':'';
     // Para transferencias y traspasos: botón eliminar solo en movimiento 'out' (evitar doble borrado)
-    var delBtn=(m._esTransf||m._esTraspaso)&&m.dir==='in'?'':
+    var delBtn=(m._esTransf||m._esTraspaso||m._esDeposito)&&m.dir==='in'?'':
       '<button class="btn btn-ghost btn-sm btn-icon" title="Eliminar" onclick="eliminarMovTesoreria(\''+m.tabla+'\',\''+baseId+'\')">🗑️</button>';
     var editBtn=(m.tabla==='recibos_cobro'||m.tabla==='ordenes_pago')?'<button class="btn btn-ghost btn-sm btn-icon" title="Editar" onclick="editarMovTesoreria(\''+m.tabla+'\',\''+baseId+'\')">✏️</button>':'';
     return '<tr>'
       +'<td>'+esc(m.fecha)+'</td>'
-      +'<td>'+(m._esTransf?'<span style="color:var(--accent)">⇄ '+esc(m.subtipo)+'</span>':esc(m.subtipo))+'</td>'
+      +'<td>'+(m._esTransf?'<span style="color:var(--accent)">⇄ '+esc(m.subtipo)+'</span>':m._esDeposito?'<span style="color:var(--accent)">↓ '+esc(m.subtipo)+'</span>':esc(m.subtipo))+'</td>'
       +'<td class="td-mono">'+esc(m.numero)+'</td>'
       +'<td>'+entNombre+'</td>'
-      +'<td>'+(fp?esc(fp.nombre):m._esTransf?'<span style="color:var(--text2);font-size:12px">Transferencia</span>':m._esTraspaso?'<span style="color:var(--text2);font-size:12px">Traspaso caja</span>':m._esRetiro?'<span style="color:var(--text2);font-size:12px">Retiro</span>':'—')+'</td>'
+      +'<td>'+(fp?esc(fp.nombre):m._esTransf?'<span style="color:var(--text2);font-size:12px">Transferencia</span>':m._esDeposito?'<span style="color:var(--text2);font-size:12px">Depósito</span>':m._esTraspaso?'<span style="color:var(--text2);font-size:12px">Traspaso caja</span>':m._esRetiro?'<span style="color:var(--text2);font-size:12px">Retiro</span>':'—')+'</td>'
       +'<td>'+destino+'</td>'
       +'<td class="td-mono td-r" style="color:var(--green)">'+(m.dir==='in'?fmtARS(m.importe):'—')+'</td>'
       +'<td class="td-mono td-r" style="color:var(--red)">'+(m.dir==='out'?fmtARS(m.importe):'—')+'</td>'
@@ -3482,7 +3501,7 @@ async function renderTesoreria(){
         <div class="fg" style="margin:0;flex:1;min-width:140px"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Banco</label><select onchange="_tesBanco=this.value;renderTesoreria()" style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"><option value="">Todos</option>${bancosOpts}</select></div>
         <div class="fg" style="margin:0;flex:1;min-width:140px"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Caja</label><select onchange="_tesCaja=this.value;renderTesoreria()" style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"><option value="">Todas</option>${cajasOpts}</select></div>
         <div class="fg" style="margin:0;flex:1;min-width:140px"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Forma de pago</label><select onchange="_tesFP=this.value;renderTesoreria()" style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"><option value="">Todas</option>${fpOpts}</select></div>
-        <div class="fg" style="margin:0;flex:0 0 auto"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Tipo</label><select onchange="_tesTipo=this.value;renderTesoreria()" style="padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"><option value="">Todos</option><option value="Cobro"${_tesTipo==='Cobro'?' selected':''}>Cobranzas</option><option value="Pago"${_tesTipo==='Pago'?' selected':''}>Pagos</option><option value="Transferencia"${_tesTipo==='Transferencia'?' selected':''}>Transferencias</option><option value="Traspaso"${_tesTipo==='Traspaso'?' selected':''}>Traspasos caja</option><option value="Retiro"${_tesTipo==='Retiro'?' selected':''}>Retiros</option></select></div>
+        <div class="fg" style="margin:0;flex:0 0 auto"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Tipo</label><select onchange="_tesTipo=this.value;renderTesoreria()" style="padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"><option value="">Todos</option><option value="Cobro"${_tesTipo==='Cobro'?' selected':''}>Cobranzas</option><option value="Pago"${_tesTipo==='Pago'?' selected':''}>Pagos</option><option value="Transferencia"${_tesTipo==='Transferencia'?' selected':''}>Transferencias</option><option value="Traspaso"${_tesTipo==='Traspaso'?' selected':''}>Traspasos caja</option><option value="Retiro"${_tesTipo==='Retiro'?' selected':''}>Retiros</option><option value="Depósito"${_tesTipo==='Depósito'?' selected':''}>Depósitos</option></select></div>
         <div class="fg" style="margin:0;flex:0 0 auto;align-self:flex-end"><button class="btn btn-ghost btn-sm" onclick="_tesDesde='';_tesHasta='';_tesBanco='';_tesCaja='';_tesFP='';_tesTipo='';renderTesoreria()">↺ Limpiar</button></div>
       </div>
     </div>
@@ -3501,6 +3520,7 @@ async function renderTesoreria(){
       <button class="btn btn-secondary btn-sm" onclick="abrirPagoDirecto()">+ Registrar pago</button>
       <button class="btn btn-secondary btn-sm" onclick="abrirTransferenciaBancaria()">⇄ Transferencia bancaria</button>
       <button class="btn btn-secondary btn-sm" onclick="abrirTraspasoCaja()">⇄ Traspaso entre cajas</button>
+      <button class="btn btn-secondary btn-sm" onclick="abrirDeposito()">↓ Depósito a banco</button>
       <button class="btn btn-secondary btn-sm" onclick="abrirRetiro()">↑ Retiro</button>
     </div>
 
@@ -3922,6 +3942,60 @@ async function saveRetiro(){
   hideLoading();
   closeModal();
   toast('Retiro registrado · '+numero+' · '+persona,'success');
+  renderTesoreria();
+}
+
+async function abrirDeposito(){
+  const eid=_empresa.id;
+  const cajas=(await DB.getE(eid,'cajas')).filter(x=>x.activo);
+  const bancos=(await DB.getE(eid,'bancos')).filter(x=>x.activo);
+  if(!cajas.length){toast('No hay cajas activas. Creá una caja antes de registrar un depósito.','error');return;}
+  if(!bancos.length){toast('No hay cuentas bancarias activas. Creá un banco antes de registrar un depósito.','error');return;}
+  var cjOpts=cajas.map(function(c){return '<option value="'+c.id+'">'+esc(c.nombre)+'</option>';}).join('');
+  var bkOpts=bancos.map(function(b){return '<option value="'+b.id+'">'+esc(b.nombre)+'</option>';}).join('');
+  const cfg=await DB.cfg(eid);const nums=cfg.nums||{};
+  const numDep=nums.DEP||1;
+  const numero='DEP-'+String(numDep).padStart(5,'0');
+  openModal('Depósito a banco',`
+    <p style="font-size:12px;color:var(--text2);margin-bottom:14px">Registrá el depósito de efectivo desde una caja hacia una cuenta bancaria. Se generará un egreso en la caja y un ingreso en el banco.</p>
+    <div class="row2">
+      <div class="fg"><label>N° Depósito</label><input value="${numero}" readonly></div>
+      <div class="fg"><label>Fecha *</label><input id="dep-f" type="date" value="${today()}"></div>
+    </div>
+    <div class="row2">
+      <div class="fg"><label>Caja origen (egreso) *</label><select id="dep-caja"><option value="">Seleccioná...</option>${cjOpts}</select></div>
+      <div class="fg"><label>Banco destino (ingreso) *</label><select id="dep-banco"><option value="">Seleccioná...</option>${bkOpts}</select></div>
+    </div>
+    <div class="fg"><label>Importe *</label><input id="dep-imp" type="number" step="0.01" placeholder="0.00"></div>
+    <div class="fg"><label>Observaciones</label><textarea id="dep-obs" rows="2"></textarea></div>
+  `,[{lbl:'Cancelar',cls:'btn-secondary',fn:'closeModal()'},{lbl:'Registrar depósito',cls:'btn-primary',fn:'saveDeposito()'}]);
+}
+
+async function saveDeposito(){
+  const eid=_empresa.id;
+  const fecha=document.getElementById('dep-f').value;
+  if(!fecha){toast('La fecha es obligatoria','error');return;}
+  const cajaOrigenId=document.getElementById('dep-caja').value;
+  if(!cajaOrigenId){toast('Seleccioná la caja origen','error');return;}
+  const bancoDestinoId=document.getElementById('dep-banco').value;
+  if(!bancoDestinoId){toast('Seleccioná el banco destino','error');return;}
+  const importe=parseFloat(document.getElementById('dep-imp').value)||0;
+  if(!importe||importe<=0){toast('El importe debe ser mayor a cero','error');return;}
+  if(await isMesCerrado(fecha)){toast('El período '+fecha.slice(0,7)+' está cerrado. No se pueden registrar operaciones.','error');return;}
+  const cfg=await DB.cfg(eid);const nums=cfg.nums||{};
+  if(!nums.DEP)nums.DEP=1;
+  const numero='DEP-'+String(nums.DEP).padStart(5,'0');
+  nums.DEP++;
+  await DB.setCfg(eid,{nums});
+  const dep={id:genId(),numero,fecha,cajaOrigenId,bancoDestinoId,importe,
+    observaciones:document.getElementById('dep-obs').value.trim(),
+    fechaCreacion:new Date().toISOString()};
+  showLoading('Registrando depósito...');
+  await DB.upsertItem(eid,'depositos',dep);
+  DB._clearCache(eid,'depositos');
+  hideLoading();
+  closeModal();
+  toast('Depósito registrado · '+numero,'success');
   renderTesoreria();
 }
 
@@ -4356,6 +4430,9 @@ function exportarExcelTesoreria(){
       } else if(m._esRetiro){
         fpNombre='Retiro';
         bancoCajaNombre=m._bk?m._bk.nombre:m._cj?m._cj.nombre:'—';
+      } else if(m._esDeposito){
+        fpNombre='Depósito';
+        bancoCajaNombre=m.dir==='out'?(m._cjOrig?m._cjOrig.nombre:'?'):(m._bkDest?m._bkDest.nombre:'?');
       } else {
         fpNombre=fp?fp.nombre:'';
         bancoCajaNombre=bk?bk.nombre:cj?cj.nombre:'—';
@@ -4364,7 +4441,7 @@ function exportarExcelTesoreria(){
         m.fecha,
         m.subtipo,
         m.numero,
-        m.entidad?m.entidad.nombre:m._esTransf?(m._bOrig?m._bOrig.nombre+' → '+(m._bDest?m._bDest.nombre:'?'):'—'):m._esTraspaso?(m._cOrig?m._cOrig.nombre+' → '+(m._cDest?m._cDest.nombre:'?'):'—'):m._esRetiro?(m._persona||'—'):'—',
+        m.entidad?m.entidad.nombre:m._esTransf?(m._bOrig?m._bOrig.nombre+' → '+(m._bDest?m._bDest.nombre:'?'):'—'):m._esDeposito?(m._cjOrig?m._cjOrig.nombre+' → '+(m._bkDest?m._bkDest.nombre:'?'):'—'):m._esTraspaso?(m._cOrig?m._cOrig.nombre+' → '+(m._cDest?m._cDest.nombre:'?'):'—'):m._esRetiro?(m._persona||'—'):'—',
         fpNombre,
         bancoCajaNombre,
         m.dir==='in'?m.importe:0,
