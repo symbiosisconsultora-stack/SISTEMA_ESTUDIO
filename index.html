@@ -498,6 +498,7 @@ const TABLE_MAP = {
   traspasos_caja:       'traspasos_caja',
   retiros:              'retiros',
   depositos:            'depositos',
+  auditoria:            'auditoria',
 };
 
 // Campos snake_case ↔ camelCase por tabla
@@ -541,6 +542,7 @@ const TABLE_COLS = {
   traspasos_caja:  new Set(['id','empresa_id','numero','fecha','caja_origen_id','caja_destino_id','importe','observaciones','fecha_creacion']),
   retiros:         new Set(['id','empresa_id','numero','fecha','banco_id','caja_id','importe','persona','observaciones','fecha_creacion']),
   depositos:       new Set(['id','empresa_id','numero','fecha','caja_origen_id','banco_destino_id','importe','observaciones','fecha_creacion']),
+  auditoria:       new Set(['id','empresa_id','fecha','hora','usuario_id','usuario_nombre','accion','tabla','registro_id','descripcion']),
 };
 const FIELD_FROM_DB = {};
 Object.entries(FIELD_TO_DB).forEach(([tbl, map]) => {
@@ -807,6 +809,77 @@ const DB = {
       return fromDB('usuarios', data[0]);
     } catch { return null; }
   },
+};
+
+// ═══════════════════════════════════════════════════════════
+// AUDITORÍA
+// ═══════════════════════════════════════════════════════════
+// Tablas que NO se auditan (configuración interna, no operacional)
+const AUDIT_SKIP=new Set(['auditoria','configuracion','empresas']);
+// Nombre legible por tabla
+const AUDIT_TBL_LABEL={
+  clientes:'Cliente',proveedores:'Proveedor',bancos:'Banco',cajas:'Caja',
+  formas_pago:'Forma de pago',rubros:'Rubro',usuarios:'Usuario',empleados:'Empleado',
+  facturas_venta:'Factura de venta',facturas_compra:'Factura de compra',
+  recibos_cobro:'Recibo de cobro',ordenes_pago:'Orden de pago',
+  notas_credito:'Nota de crédito',liquidaciones_sueldo:'Liquidación de sueldo',
+  pagos_sueldo:'Pago de sueldo',transferencias:'Transferencia bancaria',
+  traspasos_caja:'Traspaso entre cajas',retiros:'Retiro',depositos:'Depósito',
+  productos_venta:'Producto de venta',productos_compra:'Producto de compra',
+};
+
+// Registra un evento de auditoría (fire-and-forget, no bloquea la operación)
+function auditLog(eid, accion, tbl, registroId, descripcion){
+  if(!_user||AUDIT_SKIP.has(tbl))return;
+  const ahora=new Date();
+  const fecha=ahora.toISOString().slice(0,10);
+  const hora=ahora.toTimeString().slice(0,8);
+  const rec={
+    id:genId(),
+    empresa_id:eid,
+    fecha,
+    hora,
+    usuario_id:_user.id||'',
+    usuario_nombre:_user.nombre||'',
+    accion,
+    tabla:AUDIT_TBL_LABEL[tbl]||tbl,
+    registro_id:String(registroId||''),
+    descripcion:String(descripcion||''),
+  };
+  // Envío silencioso sin esperar respuesta
+  fetch(`${SB_URL}/rest/v1/auditoria`,{
+    method:'POST',
+    headers:sbHeaders({'Prefer':'return=minimal'}),
+    body:JSON.stringify({...rec})
+  }).catch(()=>{});
+}
+
+// Wrapper de DB.upsertItem con auditoría automática
+const _origUpsert=DB.upsertItem.bind(DB);
+DB.upsertItem=async function(eid,tbl,item){
+  // Detectar creación vs modificación ANTES del upsert, usando el caché actual
+  let esNuevo=true;
+  if(item.id&&!AUDIT_SKIP.has(tbl)){
+    const cached=DB._getCache(eid,tbl);
+    if(cached&&cached.some(x=>x.id===item.id))esNuevo=false;
+  }
+  const ok=await _origUpsert(eid,tbl,item);
+  if(ok&&!AUDIT_SKIP.has(tbl)){
+    const accion=esNuevo?'crear':'modificar';
+    const desc=item.numero?item.numero:(item.nombre?item.nombre:(item.descripcion||''));
+    auditLog(eid,accion,tbl,item.id||'',desc);
+  }
+  return ok;
+};
+
+// Wrapper de DB.deleteItem con auditoría automática
+const _origDelete=DB.deleteItem.bind(DB);
+DB.deleteItem=async function(eid,tbl,id){
+  const ok=await _origDelete(eid,tbl,id);
+  if(ok&&!AUDIT_SKIP.has(tbl)){
+    auditLog(eid,'eliminar',tbl,id,'');
+  }
+  return ok;
 };
 
 // ═══════════════════════════════════════════════════════════
@@ -1225,6 +1298,7 @@ const NAV_ITEMS=[
   {sec:'Admin',admin:true,items:[
     {id:'sueldos',icon:'👷',lbl:'Sueldos'},
     {id:'usuarios',icon:'👤',lbl:'Usuarios'},
+    {id:'auditoria',icon:'🔍',lbl:'Auditoría'},
     {id:'config',icon:'⚙️',lbl:'Configuración'},
   ]},
 ];
@@ -1246,6 +1320,7 @@ const SEC_INFO={
   bancos:['Bancos','Cuentas bancarias'],
   cajas:['Cajas','Cajas de efectivo y valores'],
   usuarios:['Usuarios','Gestión de acceso'],
+  auditoria:['Auditoría','Registro de cambios del sistema'],
   config:['Configuración','Datos de la empresa'],
   sueldos:['Sueldos','Empleados, liquidaciones y pagos'],
   'facturacion-masiva':['Facturación Masiva','Generación de abonos mensuales'],
@@ -1286,7 +1361,7 @@ async function navTo(sec){
     'rubros-compra':()=>renderRubros('compra'),
     'formas-pago':renderFormasPago,
     bancos:renderBancos,cajas:renderCajas,usuarios:renderUsuarios,config:renderConfig,
-    sueldos:renderSueldos,
+    sueldos:renderSueldos,auditoria:renderAuditoria,
   };
   if(map[sec]) await map[sec](c);
   else c.innerHTML=`<div class="empty"><div class="ei">🚧</div><h3>En desarrollo</h3><p>Próximamente disponible</p></div>`;
@@ -2280,6 +2355,79 @@ async function eliminarPagoSueldo(pagoId,empleadoId){
     toast('Pago eliminado','success');
     await verCCEmpleado(empleadoId);
   });
+}
+
+// ═══════════════════════════════════════════════════════════
+// AUDITORÍA
+// ═══════════════════════════════════════════════════════════
+var _audDesde='',_audHasta='',_audUsuario='',_audAccion='',_audTabla='';
+
+async function renderAuditoria(){
+  if(_user.rol!=='admin'){document.getElementById('main-content').innerHTML=`<div class="empty"><div class="ei">🔐</div><h3>Sin acceso</h3><p>Solo administradores pueden ver la auditoría</p></div>`;return;}
+  const eid=_empresa.id;
+  if(!_audDesde){const hoy=today();_audDesde=hoy.slice(0,7)+'-01';_audHasta=hoy;}
+  const registros=await DB.getE(eid,'auditoria');
+
+  // Opciones dinámicas de usuarios
+  const usuariosUniq=[...new Set(registros.map(r=>r.usuarioNombre||r.usuario_nombre||'').filter(Boolean))].sort();
+  const tablasUniq=[...new Set(registros.map(r=>r.tabla||'').filter(Boolean))].sort();
+
+  // Filtros
+  var filtrados=registros.filter(function(r){
+    const fn=r.usuarioNombre||r.usuario_nombre||'';
+    if(_audDesde&&(r.fecha||'')<_audDesde)return false;
+    if(_audHasta&&(r.fecha||'')>_audHasta)return false;
+    if(_audUsuario&&fn!==_audUsuario)return false;
+    if(_audAccion&&(r.accion||'')!==_audAccion)return false;
+    if(_audTabla&&(r.tabla||'')!==_audTabla)return false;
+    return true;
+  });
+  filtrados.sort((a,b)=>{
+    const da=(a.fecha||'')+' '+(a.hora||'');
+    const db=(b.fecha||'')+' '+(b.hora||'');
+    return da>db?-1:1;
+  });
+
+  const accionColor={crear:'var(--green)',modificar:'var(--accent)',eliminar:'var(--red)'};
+  const accionIcon={crear:'➕',modificar:'✏️',eliminar:'🗑️'};
+
+  var uOpts=usuariosUniq.map(u=>`<option value="${esc(u)}"${_audUsuario===u?' selected':''}>${esc(u)}</option>`).join('');
+  var tOpts=tablasUniq.map(t=>`<option value="${esc(t)}"${_audTabla===t?' selected':''}>${esc(t)}</option>`).join('');
+
+  var rows=filtrados.map(function(r){
+    const fn=r.usuarioNombre||r.usuario_nombre||'—';
+    const ac=r.accion||'';
+    const col=accionColor[ac]||'var(--text)';
+    const ic=accionIcon[ac]||'•';
+    const desc=r.descripcion?` · <span style="color:var(--text2)">${esc(r.descripcion)}</span>`:'';
+    return `<tr>
+      <td style="font-size:12px;white-space:nowrap">${esc(r.fecha||'—')}</td>
+      <td style="font-size:12px;white-space:nowrap;color:var(--text2)">${esc(r.hora||'—')}</td>
+      <td><span style="font-weight:600">${esc(fn)}</span></td>
+      <td><span style="color:${col};font-weight:600">${ic} ${esc(ac)}</span></td>
+      <td>${esc(r.tabla||'—')}${desc}</td>
+      <td style="font-size:11px;color:var(--text3);font-family:var(--font-mono,monospace)">${esc((r.registroId||r.registro_id||'').slice(0,8))}</td>
+    </tr>`;
+  }).join('');
+
+  document.getElementById('main-content').innerHTML=`
+    <div class="card mb20">
+      <div class="flex-c gap8 flex-wrap">
+        <div class="fg" style="margin:0;flex:0 0 auto"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Desde</label><input type="date" value="${_audDesde}" onchange="_audDesde=this.value;renderAuditoria()" style="padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"></div>
+        <div class="fg" style="margin:0;flex:0 0 auto"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Hasta</label><input type="date" value="${_audHasta}" onchange="_audHasta=this.value;renderAuditoria()" style="padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"></div>
+        <div class="fg" style="margin:0;flex:1;min-width:140px"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Usuario</label><select onchange="_audUsuario=this.value;renderAuditoria()" style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"><option value="">Todos</option>${uOpts}</select></div>
+        <div class="fg" style="margin:0;flex:0 0 auto"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Acción</label><select onchange="_audAccion=this.value;renderAuditoria()" style="padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"><option value="">Todas</option><option value="crear"${_audAccion==='crear'?' selected':''}>➕ Crear</option><option value="modificar"${_audAccion==='modificar'?' selected':''}>✏️ Modificar</option><option value="eliminar"${_audAccion==='eliminar'?' selected':''}>🗑️ Eliminar</option></select></div>
+        <div class="fg" style="margin:0;flex:1;min-width:140px"><label style="display:block;font-size:12px;font-weight:500;color:var(--text2);margin-bottom:4px">Módulo</label><select onchange="_audTabla=this.value;renderAuditoria()" style="width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:var(--r-sm);outline:none;font-family:var(--font)"><option value="">Todos</option>${tOpts}</select></div>
+        <div class="fg" style="margin:0;flex:0 0 auto;align-self:flex-end"><button class="btn btn-ghost btn-sm" onclick="_audDesde='';_audHasta='';_audUsuario='';_audAccion='';_audTabla='';renderAuditoria()">↺ Limpiar</button></div>
+      </div>
+    </div>
+    <div style="font-size:12px;color:var(--text2);margin-bottom:8px">${filtrados.length} evento${filtrados.length!==1?'s':''} encontrado${filtrados.length!==1?'s':''}</div>
+    <div class="card">
+      ${filtrados.length?`<div class="tw"><table><thead><tr><th>Fecha</th><th>Hora</th><th>Usuario</th><th>Acción</th><th>Detalle</th><th style="font-size:11px">ID</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      :`<div class="empty" style="padding:30px"><div class="ei">🔍</div><p>Sin eventos en el período seleccionado</p></div>`}
+    </div>`;
+  // Limpiar caché para que siempre traiga datos frescos la próxima vez
+  DB._clearCache(eid,'auditoria');
 }
 
 // ═══════════════════════════════════════════════════════════
